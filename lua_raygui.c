@@ -111,6 +111,16 @@ static unsigned char g_font_codepoint_bits[FONT_CODEPOINT_BITS] = {0};
 static FontTextCacheEntry g_font_text_cache[FONT_TEXT_CACHE_SIZE] = {0};
 static int g_font_text_cache_next = 0;
 
+// Rebuild batching: a newly seen codepoint marks the font dirty instead of
+// rebuilding the atlas inline. The rebuild is deferred to the end of the
+// frame (see font_flush_rebuild() called from l_finish). Outside a frame
+// (g_frame_active == false) we rebuild immediately to keep old semantics.
+// g_font_committed_count is the codepoint count at the last SUCCESSFUL
+// rebuild; on a failed rebuild we roll back to it.
+static bool g_font_dirty = false;
+static bool g_frame_active = false;
+static int  g_font_committed_count = 0;
+
 static Texture g_textures[MAX_TEXTURES] = {0};
 static bool  g_texture_used[MAX_TEXTURES] = {0};
 
@@ -593,9 +603,15 @@ static bool font_reload(void) {
     Image atlas = GenImageFontAtlas(font.glyphs, &font.recs, font.glyphCount,
                                     font.baseSize, font.glyphPadding, 0);
     font.texture = LoadTextureFromImage(atlas);
-    for (int i = 0; i < font.glyphCount; i++) {   // 字形位图改指向图集内的切片，与 raylib 一致
+    // Memory fix: free each per-glyph bitmap once it has been packed into the
+    // atlas. DrawTextEx/MeasureTextEx/raygui only need font.recs + the atlas
+    // texture; the per-glyph Image copies (an extra ~atlas-area of CPU RAM)
+    // are not needed. UnloadFontData() safely UnloadImage()s a NULL image.
+    // (raylib's own LoadFontFromMemory keeps these only for ImageDrawText,
+    // which this module never uses.)
+    for (int i = 0; i < font.glyphCount; i++) {
         UnloadImage(font.glyphs[i].image);
-        font.glyphs[i].image = ImageFromImage(atlas, font.recs[i]);
+        font.glyphs[i].image = (Image){0};
     }
     UnloadImage(atlas);
 
@@ -609,8 +625,11 @@ static bool font_reload(void) {
     if (g_font.texture.id != 0) UnloadFont(g_font);
     g_font = font;
     GuiSetFont(g_font);
+    g_font_committed_count = g_font_codepoint_count;   // count at last successful rebuild
     return true;
 }
+
+static bool font_flush_rebuild(void);
 
 static bool font_ensure_text(const char *text) {
     if (!text || text[0] == '\0') return true;
@@ -630,15 +649,33 @@ static bool font_ensure_text(const char *text) {
     }
 
     if (changed) {
-        if (!font_reload()) {
-            g_font_codepoint_count = oldCount;
-            font_rebuild_codepoint_bits();
-            font_text_cache_clear();
-            return false;
+        // Memory fix: do NOT rebuild the whole atlas inline. A burst of new
+        // codepoints in one frame (e.g. streaming AI text) would otherwise
+        // trigger one full ~22k-glyph re-rasterize + 8192^2 atlas rebuild
+        // per string, with ~400MB transients each. Mark dirty; rebuild once
+        // at end of frame (font_flush_rebuild in l_finish). Outside a frame
+        // keep the old immediate behaviour.
+        g_font_dirty = true;
+        if (!g_frame_active) {
+            if (!font_flush_rebuild()) return false;
         }
     }
 
     font_text_cache_put(hash, length);
+    return true;
+}
+
+// Rebuild the atlas once for all codepoints collected since the last rebuild.
+// On failure roll back to the last committed codepoint count and clear cache.
+static bool font_flush_rebuild(void) {
+    if (!g_font_dirty) return true;
+    g_font_dirty = false;
+    if (!font_reload()) {
+        g_font_codepoint_count = g_font_committed_count;
+        font_rebuild_codepoint_bits();
+        font_text_cache_clear();
+        return false;
+    }
     return true;
 }
 
@@ -655,6 +692,8 @@ static void font_reset(void) {
     g_font_codepoint_count = 0;
     memset(g_font_codepoint_bits, 0, sizeof(g_font_codepoint_bits));
     font_text_cache_clear();
+    g_font_dirty = false;
+    g_font_committed_count = 0;
 }
 
 //============================================================================
@@ -1267,7 +1306,10 @@ static int l_begin(lua_State *L) {
     g_ui_frame++;
     g_mouse_over_ui_last = g_mouse_over_ui_current;
     g_mouse_over_ui_current = false;
-    
+    g_frame_active = true;          // batch font rebuilds until l_finish
+    // pick up anything collected outside a frame before we start drawing
+    font_flush_rebuild();
+
     BeginDrawing();
     ClearBackground(GetColor(GuiGetStyle(DEFAULT, BACKGROUND_COLOR)));  // follow the active theme
 
@@ -1276,7 +1318,12 @@ static int l_begin(lua_State *L) {
 
 static int l_finish(lua_State *L) {
     (void)L;
+    // EndDrawing() first: flush queued draws that still reference the current
+    // atlas, THEN rebuild (one atlas rebuild per frame, max). Rebuilt font
+    // applies to the next frame.
     EndDrawing();
+    font_flush_rebuild();
+    g_frame_active = false;
     return 0;
 }
 
@@ -2162,6 +2209,18 @@ static int l_load_system_font(lua_State *L)
 //============================================================================
 // 渲染原语（xagent 等需要自绘文本/滚动区域的应用使用）
 //============================================================================
+
+// raygui.clear_font_cache() -> nil
+// Drop the recently-seen-string cache and force one atlas rebuild at the end
+// of this frame (or immediately when called outside a frame).
+static int l_clear_font_cache(lua_State *L) {
+    (void)L;
+    font_text_cache_clear();
+    g_font_dirty = true;
+    if (!g_frame_active) font_flush_rebuild();
+    return 0;
+}
+
 static Color rg_color_opt(lua_State *L, int idx) {
     Color c;
     c.r = (unsigned char)luaL_optinteger(L, idx,     255);
@@ -2444,6 +2503,7 @@ static const luaL_Reg raygui_lib[] = {
     {"set_style",       l_set_style},
     {"load_font",       l_load_font},
     {"load_system_font", l_load_system_font},
+    {"clear_font_cache", l_clear_font_cache},
     {"load_texture",    l_load_texture},
     {"load_texture_mem", l_load_texture_mem},
     {"unload_texture",  l_unload_texture},
