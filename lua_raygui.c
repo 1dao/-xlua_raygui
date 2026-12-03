@@ -1736,7 +1736,12 @@ static int l_textbox_multi(lua_State *L) {
         int cp;
         while ((cp = GetCharPressed()) > 0) {
             typed = true;
-            if (ctrl) continue;                     // Ctrl 组合不当字符输入
+            // 不用 ctrl 标志过滤字符:部分输入法(如讯飞)上屏后会让 raylib 的 Ctrl
+            // 键状态卡在"按下",于是之后每个字符都被丢弃——表现为"打字输入框没反应",
+            // 直到按一次物理 Ctrl(如粘贴 Ctrl+V)把状态复位才恢复。控制组合
+            // (Ctrl+C/V/X/A、回车、制表)只产生 <32 的控制码,用 cp<32 过滤即可;
+            // IME 上屏的汉字与 AltGr 组合的可打印字符都应正常输入。
+            if (cp < 32) continue;                  // 控制字符走上面的按键分支
             if (tbm_has_sel()) tbm_del_sel(&len);   // 有选区：先删除选区
             char utf8[5] = {0};
             int bytes = 0;
