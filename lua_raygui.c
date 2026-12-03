@@ -2057,7 +2057,8 @@ static int l_messagebox(lua_State *L) {
     font_ensure_text(message);
     font_ensure_text(buttons);
     check_mouse_hover(r);
-    int result = GuiMessageBox(r, title, message, buttons);
+    int result = -1;
+    GuiMessageBox(r, title, message, buttons, &result);
     lua_pushinteger(L, result);
     return 1;
 }
